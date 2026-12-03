@@ -15,7 +15,7 @@
  */
 const fs = require('fs')
 const path = require('path')
-const { execSync } = require('child_process')
+const { execFileSync } = require('child_process')
 const ci = require('miniprogram-ci')
 
 const root = path.resolve(__dirname, '..', '..')
@@ -25,7 +25,7 @@ const appid = process.env.WX_APPID || manifest.appid
 const projectPath = path.resolve(root, process.env.MP_PROJECT_PATH || 'miniapp/dist/build/mp-weixin')
 const keyPath = process.env.WX_PRIVATE_KEY_PATH
 const version = process.env.MP_VERSION || manifest.versionName
-const desc = process.env.MP_DESC || execSync('git log -1 --format=%h %s', { cwd: root }).toString().trim()
+const desc = process.env.MP_DESC || execFileSync('git', ['log', '-1', '--format=%h %s'], { cwd: root }).toString().trim()
 
 function fail(msg) {
   console.error(`!! ${msg}`)
