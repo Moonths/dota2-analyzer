@@ -10,6 +10,7 @@ from services.opendota import (
     get_match,
     get_player,
     get_player_matches,
+    get_player_wl,
 )
 
 # ── 信号权重 ──
@@ -248,9 +249,8 @@ async def get_cached_smurf_result(player_id: int) -> Optional[dict]:
 
         result = dict(cache["result"])
         result["cached"] = True
-        result["quota_deducted"] = False
         result["cache_source"] = "database"
-        result["message"] = "已使用小号检测缓存，不消耗今日分析次数"
+        result["message"] = "该玩家的检测结果已缓存，直接为你呈现"
         return result
     finally:
         await db.close()
@@ -271,27 +271,41 @@ async def _load_profile_cache(db, player_id: int) -> Optional[dict]:
 
 
 async def _fetch_profile(db, player_id: int, cached: Optional[dict]) -> dict:
-    if cached:
+    """档案 + 账号总场次 (存进 profile 缓存的 _total_matches, 一起按周刷新)。
+
+    总场次来自 /players/{id}/wl; 拿不到时为 None, 场次信号按中性分处理,
+    绝不能再退化成"取了几场recent就是几场"。
+    """
+    if cached and "_total_matches" in cached["data"]:
         age = _age_seconds(cached["fetched_at"])
         if age is not None and age < PROFILE_CACHE_TTL_SECONDS:
             return cached["data"]
 
     try:
-        profile_data = await asyncio.wait_for(
-            get_player(player_id), timeout=REQUEST_TIMEOUT_SECONDS
+        profile_data, wl = await asyncio.wait_for(
+            asyncio.gather(get_player(player_id), get_player_wl(player_id)),
+            timeout=REQUEST_TIMEOUT_SECONDS,
         )
     except Exception:
         return cached["data"] if cached else {}
 
-    if isinstance(profile_data, dict):
-        await db.execute(
-            "INSERT OR REPLACE INTO player_profile_cache "
-            "(account_id, data, fetched_at) VALUES (?, ?, CURRENT_TIMESTAMP)",
-            (player_id, json.dumps(profile_data, ensure_ascii=False)),
-        )
-        await db.commit()
-        return profile_data
-    return cached["data"] if cached else {}
+    if not isinstance(profile_data, dict):
+        return cached["data"] if cached else {}
+    if isinstance(wl, dict) and "win" in wl:
+        try:
+            profile_data["_total_matches"] = int(wl.get("win") or 0) + int(wl.get("lose") or 0)
+        except (TypeError, ValueError):
+            pass
+    if "_total_matches" not in profile_data and cached:
+        profile_data["_total_matches"] = cached["data"].get("_total_matches")
+
+    await db.execute(
+        "INSERT OR REPLACE INTO player_profile_cache "
+        "(account_id, data, fetched_at) VALUES (?, ?, CURRENT_TIMESTAMP)",
+        (player_id, json.dumps(profile_data, ensure_ascii=False)),
+    )
+    await db.commit()
+    return profile_data
 
 
 async def _fetch_player_matches(player_id: int) -> list[dict]:
@@ -443,7 +457,7 @@ async def detect_smurf(player_id: int) -> dict:
             return smurf_cache["result"]
 
         hero_ids = set()
-        detailed_matches = []
+        detailed_by_id: dict[int, dict] = {}
         new_match_ids = []
 
         for m in raw_matches:
@@ -460,14 +474,17 @@ async def detect_smurf(player_id: int) -> dict:
             ) as cursor:
                 row = await cursor.fetchone()
             if row:
-                detailed_matches.append(json.loads(row["data"]))
+                detailed_by_id[mid] = json.loads(row["data"])
             else:
                 new_match_ids.append(mid)
 
-        detailed_matches.extend(
-            await _fetch_missing_matches(db, player_id, new_match_ids)
-        )
+        for detail in await _fetch_missing_matches(db, player_id, new_match_ids):
+            detailed_by_id[detail.get("match_id")] = detail
 
+        detailed_matches = [
+            detailed_by_id[m["match_id"]] for m in raw_matches
+            if m.get("match_id") in detailed_by_id
+        ]
         if not detailed_matches:
             if smurf_cache:
                 return smurf_cache["result"]
@@ -518,8 +535,14 @@ async def detect_smurf(player_id: int) -> dict:
         streak_score, max_streak = _score_win_streak(player_matches)
         hero_score, hero_pool = _score_hero_pool(player_matches)
 
-        total = current_match_count
-        matches_score = 1.0 - _normalize(total, 100, 500)
+        # 账号总场次 (profile._total_matches); 拿不到就按中性分, 不能默认满嫌疑
+        total_matches = profile_data.get("_total_matches") if isinstance(profile_data, dict) else None
+        if total_matches:
+            matches_score = 1.0 - _normalize(total_matches, 100, 500)
+            matches_value, matches_detail = str(total_matches), "账号总场次，越少越可疑"
+        else:
+            matches_score = 0.5
+            matches_value, matches_detail = "?", "总场次暂未取到"
 
         composite = (
             WEIGHTS["win_rate"] * win_rate_score
@@ -549,7 +572,7 @@ async def detect_smurf(player_id: int) -> dict:
             "xpm_percentile_score": round(xpm_score, 2),
             "kda": round(avg_kda, 2),
             "kda_score": round(kda_score, 2),
-            "estimated_matches": total,
+            "total_matches": total_matches,
             "matches_score": round(matches_score, 2),
             "max_win_streak": max_streak,
             "streak_score": round(streak_score, 2),
@@ -568,13 +591,13 @@ async def detect_smurf(player_id: int) -> dict:
             {
                 "label": "GPM",
                 "value": f"{avg_gpm:.0f}",
-                "detail": "超分段平均",
+                "detail": "同英雄基准百分位",
                 "score": round(gpm_score, 2),
             },
             {
                 "label": "XPM",
                 "value": f"{avg_xpm:.0f}",
-                "detail": "超分段平均",
+                "detail": "同英雄基准百分位",
                 "score": round(xpm_score, 2),
             },
             {
@@ -585,8 +608,8 @@ async def detect_smurf(player_id: int) -> dict:
             },
             {
                 "label": "场次",
-                "value": str(total),
-                "detail": "总场次越少越可疑",
+                "value": matches_value,
+                "detail": matches_detail,
                 "score": round(matches_score, 2),
             },
             {

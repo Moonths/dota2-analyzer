@@ -9,9 +9,20 @@ function formatTime(sec) {
   return `${m}:${s.toString().padStart(2, '0')}`
 }
 
-function iconForType(t) {
-  const map = { kill: 'X', tower: 'T', roshan: 'R', item: 'I', aegis: 'A' }
-  return map[t] || 'O'
+// kill 是旧缓存的类型, 新结果拆成 first_blood / teamfight, 两种都要认
+const TYPE_META = {
+  first_blood: { icon: '一', label: '一血' },
+  kill: { icon: '杀', label: '击杀' },
+  teamfight: { icon: '团', label: '团战' },
+  end: { icon: '终', label: '终局' },
+  tower: { icon: '塔', label: '推塔' },
+  roshan: { icon: '肉', label: '肉山' },
+  item: { icon: '装', label: '装备' },
+  aegis: { icon: '盾', label: '不朽盾' },
+}
+
+function metaFor(t) {
+  return TYPE_META[t] || { icon: '·', label: t }
 }
 </script>
 
@@ -19,12 +30,12 @@ function iconForType(t) {
   <view class="timeline">
     <view v-for="(ev, i) in events" :key="i" :class="['tl-item', `tl-${ev.importance}`]">
       <view class="tl-dot">
-        <text class="tl-icon">{{ iconForType(ev.event_type) }}</text>
+        <text class="tl-icon">{{ metaFor(ev.event_type).icon }}</text>
       </view>
       <view class="tl-line" v-if="i < events.length - 1"></view>
       <view class="tl-content">
         <view class="tl-top">
-          <text class="tl-type">{{ ev.event_type }}</text>
+          <text class="tl-type">{{ metaFor(ev.event_type).label }}</text>
           <text class="tl-time">{{ formatTime(ev.time) }}</text>
         </view>
         <text class="tl-desc">{{ ev.description }}</text>

@@ -1,14 +1,10 @@
 import json
 import aiosqlite
 from pathlib import Path
-from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 DB_DIR = Path("data")
 DB_PATH = DB_DIR / "dota2.db"
-CHINA_TIMEZONE = timezone(timedelta(hours=8))
-DAILY_QUOTA_LIMIT = 3
-QUOTA_TYPE_ANALYSIS = "analysis"
 
 
 async def get_db() -> aiosqlite.Connection:
@@ -44,7 +40,10 @@ async def _migrate_v1(db: aiosqlite.Connection):
 
 
 async def _migrate_v2_add_quota_type(db: aiosqlite.Connection):
-    """v2: daily_quota 从单一 count 迁移到 quota_type 方案"""
+    """v2: daily_quota 从单一 count 迁移到 quota_type 方案。
+
+    每日分析额度已取消, 本表不再写入, 迁移保留只为旧库能正常初始化。
+    """
     cursor = await db.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name='daily_quota'"
     )
@@ -354,63 +353,21 @@ async def init_db():
     await db.close()
 
 
-async def check_and_deduct_quota(
-    openid: str,
-    quota_type: str = QUOTA_TYPE_ANALYSIS,
-    limit: int = DAILY_QUOTA_LIMIT,
-) -> bool:
-    """检查并扣除每日配额。返回 True 表示额度可用且已扣除。"""
-    from config import settings
-    if settings.dev_mode:
-        return True
-    today = datetime.now(CHINA_TIMEZONE).date().isoformat()
-    db = await get_db()
-    try:
-        async with db.execute(
-            "SELECT COALESCE(SUM(count), 0) AS used FROM daily_quota "
-            "WHERE openid = ? AND date = ?",
-            (openid, today),
-        ) as cursor:
-            row = await cursor.fetchone()
-        used = row["used"] if row else 0
-        if used >= limit:
-            return False
-        await db.execute(
-            "INSERT INTO daily_quota (openid, date, quota_type, count) "
-            "VALUES (?, ?, ?, 1) "
-            "ON CONFLICT(openid, date, quota_type) DO UPDATE SET count = count + 1",
-            (openid, today, quota_type),
-        )
-        await db.commit()
-        return True
-    finally:
-        await db.close()
+def is_valid_analysis(result: dict | None) -> bool:
+    """缓存结果是否还能直接给用户看。
 
-
-async def get_quota_usage(openid: str, quota_type: str = None) -> int:
-    """返回今天已经使用的额度。"""
-    from config import settings
-    if settings.dev_mode:
-        return 0
-    today = datetime.now(CHINA_TIMEZONE).date().isoformat()
-    db = await get_db()
-    try:
-        async with db.execute(
-            "SELECT COALESCE(SUM(count), 0) AS used FROM daily_quota "
-            "WHERE openid = ? AND date = ?",
-            (openid, today),
-        ) as cursor:
-            row = await cursor.fetchone()
-        return row["used"] if row else 0
-    finally:
-        await db.close()
+    旧版本结果 (AI 编造时间线, 无 timeline_source) 与降级结果 (解析失败,
+    只有一血+终局) 都不算有效: 前者是假数据, 后者下次应重新分析拿完整时间线。
+    """
+    return bool(result) and result.get("timeline_source") == "game_log" and not result.get("degraded")
 
 
 async def get_cached_analysis_by_match(match_id: int) -> Optional[dict]:
     """按比赛 ID 读取共享缓存。
 
     新数据优先从 match_analysis_cache 读取；旧版本已经写进
-    match_analyses 的记录会在第一次命中时回填到新表。
+    match_analyses 的记录只有仍然有效时才会回填到新表:
+    无效行一旦占住 match_analysis_cache 的主键, 新结果就永远写不进去。
     """
     db = await get_db()
     try:
@@ -451,6 +408,8 @@ async def get_cached_analysis_by_match(match_id: int) -> Optional[dict]:
             result["provider"] = legacy["provider"]
         if not result.get("model"):
             result["model"] = legacy["model"]
+        if not is_valid_analysis(result):
+            return None
 
         await db.execute(
             """INSERT OR IGNORE INTO match_analysis_cache
@@ -497,14 +456,31 @@ async def save_match_analysis_cache(
     duration: int,
     openid: str,
 ) -> None:
-    """写入一场比赛唯一的共享分析缓存，重复写入不会覆盖已有结果。"""
+    """写入一场比赛唯一的共享分析缓存。
+
+    同一比赛在新结果出来时覆盖旧行: 调用方持有比赛级锁, 走到这里说明
+    现有缓存是无效的 (旧版编造时间线 / 降级结果), 必须被新结果顶掉。
+    """
     await db.execute(
         """INSERT INTO match_analysis_cache
            (match_id, share_id, provider, model, raw_data,
             analysis_result, player_names, hero_names, skill_level,
             avg_mmr, radiant_win, duration, openid, updated_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-           ON CONFLICT(match_id) DO NOTHING""",
+           ON CONFLICT(match_id) DO UPDATE SET
+               share_id = excluded.share_id,
+               provider = excluded.provider,
+               model = excluded.model,
+               raw_data = excluded.raw_data,
+               analysis_result = excluded.analysis_result,
+               player_names = excluded.player_names,
+               hero_names = excluded.hero_names,
+               skill_level = excluded.skill_level,
+               avg_mmr = excluded.avg_mmr,
+               radiant_win = excluded.radiant_win,
+               duration = excluded.duration,
+               openid = excluded.openid,
+               updated_at = CURRENT_TIMESTAMP""",
         (
             match_id,
             share_id,

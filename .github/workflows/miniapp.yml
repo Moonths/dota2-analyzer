@@ -1,0 +1,53 @@
+name: Upload Miniapp
+
+# push 到 main 且改了 miniapp/** 时, 自动构建并上传一个"开发版本"到微信 (robot 1)。
+# 提交审核、发布仍然在公众平台手动操作。
+# 前提: 公众平台已生成上传密钥并关闭该密钥的 IP 白名单 (GitHub runner 的 IP 是动态的),
+#       密钥存在仓库 secret WECHAT_PRIVATE_KEY 里。
+on:
+  push:
+    branches: [main]
+    paths: ['miniapp/**']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "版本号 (留空用 manifest.json 的 versionName)"
+        type: string
+        required: false
+      desc:
+        description: "版本备注 (留空用最近一条 commit)"
+
+concurrency:
+  group: miniapp-upload
+  cancel-in-progress: false
+
+jobs:
+  upload:
+    name: Upload dev version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: miniapp/package-lock.json
+      - run: npm ci
+        working-directory: miniapp
+      - run: npm run build:mp-weixin
+        working-directory: miniapp
+      # miniprogram-ci 装在仓库外的临时目录, 不动 miniapp 的 package.json / lockfile
+      - run: npm install --prefix "$RUNNER_TEMP/mpci" miniprogram-ci@2.1.31 --no-audit --no-fund
+      - name: Write upload key
+        env:
+          WECHAT_PRIVATE_KEY: ${{ secrets.WECHAT_PRIVATE_KEY }}
+        run: |
+          [ -n "$WECHAT_PRIVATE_KEY" ] || { echo "缺少仓库 secret WECHAT_PRIVATE_KEY (小程序上传密钥)"; exit 1; }
+          echo "$WECHAT_PRIVATE_KEY" > "$RUNNER_TEMP/private.key"
+      - name: Upload
+        env:
+          NODE_PATH: ${{ runner.temp }}/mpci/node_modules
+          WX_PRIVATE_KEY_PATH: ${{ runner.temp }}/private.key
+          MP_VERSION: ${{ inputs.version }}
+          MP_DESC: ${{ inputs.desc }}
+        run: node .github/scripts/upload-miniapp.cjs

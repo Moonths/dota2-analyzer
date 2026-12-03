@@ -23,7 +23,6 @@ const showHistory = ref(false)
 // ── 捕鱼执法 ──
 const smurfId = ref('')
 const smurfLoading = ref(false)
-const smurfConfirming = ref(false)
 const smurfError = ref('')
 const smurfResult = ref(null)
 const smurfExpanded = ref(false)
@@ -129,29 +128,6 @@ function goDirectMatch() {
   analyzeMatch(id)
 }
 
-function confirmQuota(kind) {
-  return api.getQuota().then((quota) => {
-    const remaining = quota && typeof quota.remaining === 'number'
-      ? quota.remaining
-      : (quota && typeof quota.analysis_remaining === 'number' ? quota.analysis_remaining : 0)
-    if (remaining <= 0) {
-      uni.showToast({ title: '今天 3 次分析机会已用完，明天再来！', icon: 'none', duration: 2500 })
-      return false
-    }
-    const label = kind === 'analysis' ? '比赛分析' : '小号检测'
-    return new Promise((resolve) => {
-      uni.showModal({
-        title: '今日分析机会',
-        content: `本次${label}会消耗 1 次机会，今天还剩 ${remaining} 次。`,
-        confirmText: kind === 'analysis' ? '继续分析' : '继续检测',
-        cancelText: '先不',
-        success: (res) => resolve(!!res.confirm),
-        fail: () => resolve(false),
-      })
-    })
-  }).catch(() => true)
-}
-
 // Vue3 setup 中必须通过 uni-app 导入注册，直接声明 function 不会生效
 onShareAppMessage(() => ({
   imageUrl: shareImagePath.value,
@@ -162,27 +138,21 @@ onShareAppMessage(() => ({
 // ── 捕鱼执法 ──
 async function runSmurfCheck() {
   const now = Date.now()
-  if (smurfLoading.value || smurfConfirming.value || now - smurfLastRunAt < 600) return
+  if (smurfLoading.value || now - smurfLastRunAt < 600) return
   const id = parseInt(smurfId.value.trim())
   if (!id) { smurfError.value = '请输入有效的玩家ID'; return }
 
   smurfLastRunAt = now
-  smurfConfirming.value = true
+  // 已有检测结果就直接展示, 省掉一次重新计算
   try {
-    try {
-      const cached = await api.getCachedSmurf(id)
-      if (cached && typeof cached.score === 'number') {
-        smurfResult.value = cached
-        smurfExpanded.value = false
-        smurfCacheHint.value = cached.message || '已使用小号检测缓存，不消耗今日次数'
-        return
-      }
-    } catch (e) {}
-
-    if (!(await confirmQuota('smurf'))) return
-  } finally {
-    smurfConfirming.value = false
-  }
+    const cached = await api.getCachedSmurf(id)
+    if (cached && typeof cached.score === 'number') {
+      smurfResult.value = cached
+      smurfExpanded.value = false
+      smurfCacheHint.value = cached.message || '已展示该玩家已有的检测结果'
+      return
+    }
+  } catch (e) {}
 
   const seq = ++smurfRequestSeq
   smurfLoading.value = true; smurfError.value = ''
@@ -192,7 +162,7 @@ async function runSmurfCheck() {
     const result = await api.smurfCheck(id)
     if (seq === smurfRequestSeq) {
       smurfResult.value = result
-      smurfCacheHint.value = result.cached ? (result.message || '已使用缓存，不消耗次数') : ''
+      smurfCacheHint.value = result.cached ? (result.message || '') : ''
       saveHistory('smurf', id.toString(), `查小号 ${id}`)
       showHistory.value = false
     }
@@ -284,7 +254,7 @@ function formatTime(ts) { return new Date(ts * 1000).toLocaleDateString('zh-CN')
               </view>
             </view>
           </view>
-          <view class="btn btn-primary" @click="runSmurfCheck"><text>{{ smurfLoading || smurfConfirming ?'检测中...':'检测小号' }}</text></view>
+          <view class="btn btn-primary" @click="runSmurfCheck"><text>{{ smurfLoading ?'检测中...':'检测小号' }}</text></view>
         </view>
 
         <view v-if="smurfLoading && searchMode==='smurf'" class="smurf-loading">
@@ -346,6 +316,7 @@ function formatTime(ts) { return new Date(ts * 1000).toLocaleDateString('zh-CN')
               <view class="match-meta">
                 <text :class="['tag',m.is_win?'tag-win':'tag-loss']">{{ m.is_win?'WIN':'LOSS' }}</text>
                 <text class="match-time">{{ formatDuration(m.duration) }}</text>
+                <text v-if="m.mode_label && m.mode_label !== '天梯' && m.mode_label !== '普通匹配'" class="match-mode">{{ m.mode_label }}</text>
                 <text class="match-date">{{ formatTime(m.start_time) }}</text>
               </view>
             </view>
@@ -405,6 +376,7 @@ function formatTime(ts) { return new Date(ts * 1000).toLocaleDateString('zh-CN')
 .match-kda{font-size:26rpx;color:var(--ink-2);margin:6rpx 0;font-weight:500}
 .match-meta{display:flex;align-items:center;gap:16rpx;font-size:22rpx;color:var(--ink-3);font-weight:500}
 .match-time,.match-date{color:var(--ink-3)}
+.match-mode{color:var(--accent);font-weight:600;white-space:nowrap}
 .btn{display:inline-flex;align-items:center;gap:12rpx;padding:20rpx 40rpx;border-radius:var(--r-sm);font-size:26rpx;font-weight:600;border:1px solid var(--border);background:var(--bg);color:var(--text-primary)}
 .btn-primary{background:var(--accent);border-color:transparent;color:var(--on-accent);font-weight:700}
 .btn-trial{padding:14rpx 28rpx;background:var(--accent);color:var(--on-accent);border-radius:var(--r-sm);font-size:24rpx;font-weight:800;flex-shrink:0;letter-spacing:.04em}

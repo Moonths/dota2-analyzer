@@ -1,6 +1,7 @@
 """OpenDota API 客户端"""
 import asyncio
 import random
+import time
 import httpx
 from typing import Optional
 
@@ -9,6 +10,9 @@ HEADERS = {
     "User-Agent": "Dota2Analyzer/1.0 (contact@example.com)",
     "Accept": "application/json",
 }
+# 英雄/物品常量几乎不变, 进程内缓存一天, 省下每次分析都打 OpenDota 的配额
+CONSTANTS_TTL_SECONDS = 24 * 3600
+_constants_cache: dict[str, tuple[float, object]] = {}
 
 TRANSIENT_STATUS_CODES = {
     429,
@@ -60,9 +64,97 @@ async def _request(
     raise last_err
 
 
+async def _cached_constants(name: str, loader) -> dict:
+    hit = _constants_cache.get(name)
+    if hit and time.monotonic() - hit[0] < CONSTANTS_TTL_SECONDS:
+        return hit[1]
+    data = await loader()
+    if data:
+        _constants_cache[name] = (time.monotonic(), data)
+    return data
+
+
+def friendly_error(e: Exception) -> str:
+    """给用户看的错误说明。超时类异常 str() 是空的, 原样拼出来就成了"失败: "。"""
+    if isinstance(e, httpx.TimeoutException):
+        return "OpenDota 响应超时，请稍后再试"
+    return str(e) or type(e).__name__
+
+
 async def get_match(match_id: int, retries: int = 3) -> dict:
     """获取单场比赛完整数据 (retries 可降为 0/1 用于轮询场景)"""
     return await _request(f"{BASE_URL}/matches/{match_id}", retries=retries, timeout=20.0)
+
+
+async def get_match_or_request(match_id: int, wait_rounds: int = 10, interval: float = 5.0) -> Optional[dict]:
+    """拉比赛详情; OpenDota 没有 (404) 时提交一次抓取请求并轮询, 等不到返回 None。
+
+    自定义房间 (约战/内战) 不在公开匹配历史里, OpenDota 只有在有人请求过之后
+    才会去 Steam 拉详情和 replay, 所以 404 不代表比赛不存在。
+    """
+    try:
+        return await get_match(match_id)
+    except httpx.HTTPStatusError as e:
+        if e.response.status_code != 404:
+            raise
+    if not await request_parse(match_id):
+        return None
+    for _ in range(wait_rounds):
+        await asyncio.sleep(interval)
+        try:
+            return await get_match(match_id, retries=1)
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code == 404:
+                continue
+            raise
+        except Exception:
+            continue
+    return None
+
+
+# ── 模式识别 ──
+# 只按 lobby_type 判断会把加速模式 (lobby_type=0) 当成普通匹配, 所以先看 game_mode
+GAME_MODE_NAMES = {
+    0: "未知模式", 1: "中路大战", 2: "队长模式", 3: "随机征召", 4: "单选阵营",
+    5: "全随机", 7: "全随机挑战", 8: "中路1v1", 9: "全阵营选择", 12: "破泺之战",
+    15: "突变", 16: "人机合作", 17: "人机对战", 18: "活动模式", 19: "全随机死亡竞赛",
+    20: "中路单挑", 21: "全阵营征召", 22: "全阵营选择", 23: "加速模式", 24: "突变",
+}
+LOBBY_TYPE_NAMES = {
+    -1: "未知", 0: "普通匹配", 1: "自定义房间", 2: "锦标赛", 3: "教程",
+    4: "人机合作", 5: "天梯组排", 6: "天梯单排", 7: "天梯", 8: "中路1v1", 9: "Battle Cup",
+}
+
+
+def match_mode(lobby_type, game_mode) -> tuple[str, str]:
+    """返回 (给用户看的模式标签, 给 AI 看的模式说明)。
+
+    优先级: 加速模式 > 自定义房间 > 非全阵营选择的游戏模式名 > 大厅类型。
+    """
+    lobby_type = lobby_type if isinstance(lobby_type, int) else 0
+    game_mode = game_mode if isinstance(game_mode, int) else 0
+    mode_name = GAME_MODE_NAMES.get(game_mode, "其他模式")
+
+    if game_mode == 23:
+        return "加速模式", (
+            "加速模式 (Turbo): 一局通常 10-20 分钟, 金币和经验获取大幅加快, "
+            "GPM/XPM/伤害普遍比普通模式高出一截, 没有 MMR 评价。"
+            "评判时按加速模式的标准, 不要拿普通模式的时长和基准去苛责。"
+        )
+    if lobby_type == 1:
+        return f"自定义房间·{mode_name}", (
+            "自定义房间 (约战/内战): 朋友之间组织的比赛, 没有匹配机制, 选手段位可能差距很大, "
+            "对低段位选手宽容一些。"
+        )
+    if game_mode not in (9, 22):
+        return mode_name, f"游戏模式: {mode_name} (非全阵营选择, 英雄池和规则与常规不同)"
+    if lobby_type == 7:
+        return "天梯", "天梯排位"
+    if lobby_type == 4:
+        return "人机合作", "人机合作 (打电脑)"
+    if lobby_type == 2:
+        return "锦标赛", "锦标赛/联赛房间"
+    return LOBBY_TYPE_NAMES.get(lobby_type, "普通匹配"), "普通匹配 (非排位)"
 
 
 async def request_parse(match_id: int) -> bool:
@@ -91,6 +183,14 @@ async def get_player_matches(player_id: int, limit: int = 20) -> list[dict]:
     return await _request(f"{BASE_URL}/players/{player_id}/matches", {"limit": limit})
 
 
+async def get_player_wl(player_id: int) -> dict:
+    """获取玩家账号总胜负场次 {"win": W, "lose": L} (OpenDota 返回单元素列表)"""
+    data = await _request(f"{BASE_URL}/players/{player_id}/wl")
+    if isinstance(data, list):
+        data = data[0] if data else {}
+    return data if isinstance(data, dict) else {}
+
+
 async def get_player_ratings(player_id: int) -> list[dict]:
     """获取玩家历史段位记录。
 
@@ -115,8 +215,19 @@ async def get_player_matches_full(
 
 async def get_heroes() -> dict[int, dict]:
     """获取英雄列表 {id: {name, localized_name, ...}}"""
-    heroes = await _request(f"{BASE_URL}/heroes")
-    return {h["id"]: h for h in heroes}
+    async def _load():
+        heroes = await _request(f"{BASE_URL}/heroes")
+        return {h["id"]: h for h in heroes}
+    return await _cached_constants("heroes", _load)
+
+
+async def get_items() -> dict[int, dict]:
+    """获取物品常量 {id: {name, dname, cost, ...}} (终局装备 item_N 是数字 id, 要靠它翻译)"""
+    async def _load():
+        items = await _request(f"{BASE_URL}/constants/items")
+        values = items.values() if isinstance(items, dict) else items
+        return {v["id"]: v for v in values if isinstance(v, dict) and "id" in v}
+    return await _cached_constants("items", _load)
 
 
 async def get_benchmarks(hero_id: int) -> Optional[dict]:

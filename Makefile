@@ -1,4 +1,4 @@
-.PHONY: dev dev-backend dev-frontend install build
+.PHONY: dev dev-backend dev-frontend install build check
 dev:
 	@bash dev.sh
 dev-backend:
@@ -10,3 +10,9 @@ install:
 	@cd frontend && npm install
 build:
 	@cd frontend && npx vite build
+# 和 CI (.github/workflows/ci.yml) 同一套检查, 发 PR 前本地先跑一遍
+check:
+	@cd backend && . venv/bin/activate && python -m compileall -q . && python smoke_test.py
+	@cd frontend && npm run build
+	@cd miniapp && npm run build:mp-weixin
+	@echo "all checks passed"

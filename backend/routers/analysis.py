@@ -8,11 +8,9 @@ from fastapi import APIRouter, HTTPException, Query
 
 from config import settings
 from database.db import (
-    DAILY_QUOTA_LIMIT,
-    check_and_deduct_quota,
     get_cached_analysis_by_match,
     get_db,
-    get_quota_usage,
+    is_valid_analysis,
     save_match_analysis_cache,
 )
 from models.schemas import AnalyzeRequest
@@ -23,7 +21,7 @@ from services.cache import (
     cache_set_json,
     resource_lock,
 )
-from services.opendota import get_match, request_parse
+from services.opendota import friendly_error, get_match, get_match_or_request, request_parse
 
 router = APIRouter(prefix="/api", tags=["analysis"])
 
@@ -31,6 +29,8 @@ ANALYSIS_LOCK_TTL = 180
 ANALYSIS_LOCK_WAIT_SECONDS = 90.0
 PARSE_WAIT_ROUNDS = 8   # 解析轮询次数
 PARSE_WAIT_INTERVAL = 5  # 每轮间隔秒数
+
+CACHE_HINT = "本场已有分析结果，直接为你呈现"
 
 
 def _analysis_cache_key(match_id: int) -> str:
@@ -76,22 +76,16 @@ def _with_share_url(result: dict) -> dict:
 def _mark_cached(result: dict, source: str) -> dict:
     out = dict(result)
     out["cached"] = True
-    out["quota_deducted"] = False
     out["cache_source"] = source
-    out["message"] = "已使用共享缓存，不消耗今日分析次数"
+    out["message"] = CACHE_HINT
     return _with_share_url(out)
 
 
 def _mark_fresh(result: dict) -> dict:
     out = dict(result)
     out["cached"] = False
-    out["quota_deducted"] = not settings.dev_mode
     out["cache_source"] = "fresh"
-    out["message"] = (
-        "分析完成，本次已消耗 1 次今日机会"
-        if not settings.dev_mode
-        else "开发模式：本次分析未扣除额度"
-    )
+    out["message"] = "分析完成"
     return _with_share_url(out)
 
 
@@ -101,16 +95,13 @@ async def _load_cached_analysis(match_id: int) -> tuple[dict | None, str | None]
     旧版本结果 (AI 编造时间线) 与降级结果 (解析失败, 只有一血+终局)
     都视为无缓存, 下次请求会重新分析。
     """
-    def _valid(r: dict | None) -> bool:
-        return bool(r) and r.get("timeline_source") == "game_log" and not r.get("degraded")
-
     cache_key = _analysis_cache_key(match_id)
     redis_cached = await cache_get_json(cache_key)
-    if _valid(redis_cached):
+    if is_valid_analysis(redis_cached):
         return redis_cached, "redis"
 
     db_cached = await get_cached_analysis_by_match(match_id)
-    if _valid(db_cached):
+    if is_valid_analysis(db_cached):
         await cache_set_json(cache_key, db_cached)
         return db_cached, "database"
     return None, None
@@ -118,28 +109,28 @@ async def _load_cached_analysis(match_id: int) -> tuple[dict | None, str | None]
 
 @router.get("/quota")
 async def get_quota(openid: str = Query(default="anonymous")):
-    """返回当前用户今天剩余的共享分析额度。"""
-    if settings.dev_mode:
-        used = 0
-    else:
-        used = await get_quota_usage(openid)
+    """兼容旧版小程序: 每日分析额度已取消, 永远返回"不限"。
 
-    remaining = max(DAILY_QUOTA_LIMIT - used, 0)
+    旧客户端拿 remaining <= 0 判断是否弹"次数用完", 所以给一个足够大的数,
+    等小程序发版后这个接口就没人调了。
+    """
+    unlimited = 9999
     return {
-        "limit": DAILY_QUOTA_LIMIT,
-        "used": used,
-        "remaining": remaining,
+        "limit": None,
+        "used": 0,
+        "remaining": unlimited,
+        "unlimited": True,
         # 保留旧字段，方便小程序过渡。
-        "analysis_limit": DAILY_QUOTA_LIMIT,
-        "analysis_remaining": remaining,
-        "smurf_limit": DAILY_QUOTA_LIMIT,
-        "smurf_remaining": remaining,
+        "analysis_limit": None,
+        "analysis_remaining": unlimited,
+        "smurf_limit": None,
+        "smurf_remaining": unlimited,
     }
 
 
 @router.get("/analysis/{match_id}/cache")
 async def get_cached_match_analysis(match_id: int):
-    """只读查询已有比赛分析，不消耗额度。"""
+    """只读查询已有比赛分析。"""
     cached, source = await _load_cached_analysis(match_id)
     if not cached:
         raise HTTPException(status_code=404, detail="暂无该比赛的缓存分析")
@@ -148,7 +139,6 @@ async def get_cached_match_analysis(match_id: int):
 
 @router.post("/analyze")
 async def analyze_match_endpoint(req: AnalyzeRequest):
-    openid = req.openid or "anonymous"
     cache_key = _analysis_cache_key(req.match_id)
 
     cached, source = await _load_cached_analysis(req.match_id)
@@ -167,7 +157,7 @@ async def analyze_match_endpoint(req: AnalyzeRequest):
                 return _mark_cached(cached, source or "database")
 
             try:
-                match_data = await get_match(req.match_id)
+                match_data = await get_match_or_request(req.match_id)
             except httpx.HTTPStatusError as e:
                 status = e.response.status_code
                 if status in (502, 503, 504, 520, 521, 522, 523, 524, 525):
@@ -175,19 +165,20 @@ async def analyze_match_endpoint(req: AnalyzeRequest):
                         status_code=502,
                         detail="OpenDota 暂时不可用，请稍后再试",
                     )
-                if status == 404:
-                    raise HTTPException(
-                        status_code=404,
-                        detail="比赛不存在或 OpenDota 尚未收录",
-                    )
                 if status == 429:
                     raise HTTPException(
                         status_code=503,
                         detail="OpenDota 请求过于频繁，请稍后再试",
                     )
-                raise HTTPException(status_code=500, detail=f"无法获取比赛数据: {str(e)}")
+                raise HTTPException(status_code=500, detail=f"无法获取比赛数据: {friendly_error(e)}")
             except Exception as e:
-                raise HTTPException(status_code=500, detail=f"无法获取比赛数据: {str(e)}")
+                raise HTTPException(status_code=500, detail=f"无法获取比赛数据: {friendly_error(e)}")
+            # None: OpenDota 404 且提交抓取后也没等到 (比赛 ID 不存在, 或录像已过期)
+            if not match_data:
+                raise HTTPException(
+                    status_code=404,
+                    detail="比赛不存在、尚未被 OpenDota 收录，或自定义房间的录像已过期",
+                )
 
             if not match_data.get("players"):
                 raise HTTPException(status_code=404, detail="比赛数据为空或尚未解析")
@@ -196,11 +187,6 @@ async def analyze_match_endpoint(req: AnalyzeRequest):
             match_data = await _ensure_parsed(req.match_id, match_data)
 
             provider = req.provider or settings.default_ai_provider
-            if not await check_and_deduct_quota(openid, "analysis", DAILY_QUOTA_LIMIT):
-                raise HTTPException(
-                    status_code=429,
-                    detail="今天 3 次分析机会已用完，明天再来！已分析过的比赛仍可直接查看。",
-                )
 
             try:
                 result = await analyze_match(match_data, provider=provider, model=req.model)
@@ -217,7 +203,7 @@ async def analyze_match_endpoint(req: AnalyzeRequest):
             result["share_id"] = share_id
             result["match_id"] = req.match_id
             result["provider"] = provider
-            result["model"] = req.model or provider
+            result["model"] = result["model"] or req.model or provider
             result["share_url"] = f"{settings.share_base_url}/share/{share_id}"
 
             if not degraded:
@@ -226,17 +212,17 @@ async def analyze_match_endpoint(req: AnalyzeRequest):
                 analysis_result_json = json.dumps(result, ensure_ascii=False)
                 raw_data_json = json.dumps(match_data, ensure_ascii=False)
 
-            if not degraded:
                 db = await get_db()
                 try:
+                    # 旧表仅用于旧分享链接兜底; 同一比赛重新分析时覆盖旧行, 避免主键冲突
                     await db.execute(
-                        """INSERT INTO match_analyses
+                        """INSERT OR REPLACE INTO match_analyses
                            (id, match_id, share_id, provider, model, raw_data,
                             analysis_result, player_names, hero_names,
                             skill_level, avg_mmr, radiant_win, duration, openid)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')""",
                         (
-                            f"{req.match_id}_{provider}_{openid}",
+                            f"{req.match_id}_{provider}",
                             req.match_id,
                             share_id,
                             provider,
@@ -249,7 +235,6 @@ async def analyze_match_endpoint(req: AnalyzeRequest):
                             result.get("avg_mmr"),
                             result.get("radiant_win", False),
                             result.get("duration", 0),
-                            openid,
                         ),
                     )
                     await save_match_analysis_cache(
@@ -266,7 +251,7 @@ async def analyze_match_endpoint(req: AnalyzeRequest):
                         avg_mmr=result.get("avg_mmr"),
                         radiant_win=result.get("radiant_win", False),
                         duration=result.get("duration", 0),
-                        openid=openid,
+                        openid="",
                     )
                     await db.commit()
                 finally:
