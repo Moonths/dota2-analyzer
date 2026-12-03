@@ -20,7 +20,6 @@ const selectedModel = ref('')
 // ── 捕鱼执法 ──
 const smurfId = ref('')
 const smurfLoading = ref(false)
-const smurfConfirming = ref(false)
 const smurfError = ref('')
 const smurfResult = ref<SmurfResult | null>(null)
 const smurfExpanded = ref(false)
@@ -83,25 +82,6 @@ watch(selectedProvider, () => {
   selectedModel.value = currentModels.value[0] || ''
 })
 
-async function confirmQuota(kind: 'analysis' | 'smurf'): Promise<boolean> {
-  try {
-    const quota = await api.getQuota()
-    const remaining = quota?.remaining ?? quota?.analysis_remaining ?? 0
-    if (remaining <= 0) {
-      const message = kind === 'analysis'
-        ? '今天 3 次分析机会已用完，明天再来。已分析过的比赛仍可重复查看。'
-        : '今天 3 次分析机会已用完，明天再来。'
-      window.alert(message)
-      return false
-    }
-    const label = kind === 'analysis' ? '比赛分析' : '小号检测'
-    return window.confirm(`本次${label}会消耗 1 次机会，今天还剩 ${remaining} 次。确定继续吗？`)
-  } catch {
-    // 额度查询失败时不阻断，由后端接口最终兜底。
-    return true
-  }
-}
-
 // ── 比赛分析 methods ──
 async function searchPlayer() {
   const id = parseInt(playerId.value.trim())
@@ -140,27 +120,21 @@ async function goDirectMatch() {
 // ── 捕鱼执法 methods ──
 async function runSmurfCheck() {
   const now = Date.now()
-  if (smurfLoading.value || smurfConfirming.value || now - smurfLastRunAt < 600) return
+  if (smurfLoading.value || now - smurfLastRunAt < 600) return
   const id = parseInt(smurfId.value.trim())
   if (!id) { smurfError.value = '请输入有效的玩家ID'; return }
 
   smurfLastRunAt = now
-  smurfConfirming.value = true
+  // 已有检测结果就直接展示, 省掉一次重新计算
   try {
-    try {
-      const cached = await api.getCachedSmurf(id)
-      if (cached?.score !== undefined) {
-        smurfResult.value = cached
-        smurfExpanded.value = false
-        smurfCacheHint.value = cached.message || '已使用小号检测缓存，不消耗今日次数'
-        return
-      }
-    } catch {}
-
-    if (!(await confirmQuota('smurf'))) return
-  } finally {
-    smurfConfirming.value = false
-  }
+    const cached = await api.getCachedSmurf(id)
+    if (cached?.score !== undefined) {
+      smurfResult.value = cached
+      smurfExpanded.value = false
+      smurfCacheHint.value = cached.message || '已展示该玩家已有的检测结果'
+      return
+    }
+  } catch {}
 
   const seq = ++smurfRequestSeq
   smurfLoading.value = true
@@ -173,7 +147,7 @@ async function runSmurfCheck() {
     const result = await api.smurfCheck(id)
     if (seq === smurfRequestSeq) {
       smurfResult.value = result
-      smurfCacheHint.value = result.cached ? (result.message || '已使用缓存，不消耗次数') : ''
+      smurfCacheHint.value = result.cached ? (result.message || '') : ''
     }
   } catch (e: any) {
     if (seq === smurfRequestSeq) smurfError.value = e.message || '检测失败'
@@ -289,8 +263,8 @@ function formatTime(ts: number) {
                 class="search-input card-input"
                 @keyup.enter="runSmurfCheck"
               />
-              <button class="btn btn-primary" @click="runSmurfCheck" :disabled="smurfLoading || smurfConfirming">
-                {{ smurfLoading || smurfConfirming ? '检测中...' : '检测' }}
+              <button class="btn btn-primary" @click="runSmurfCheck" :disabled="smurfLoading">
+                {{ smurfLoading ? '检测中...' : '检测' }}
               </button>
             </div>
 
@@ -382,6 +356,7 @@ function formatTime(ts: number) {
                   {{ m.is_win ? 'WIN' : 'LOSS' }}
                 </span>
                 <span class="match-time">{{ formatDuration(m.duration) }}</span>
+                <span v-if="m.mode_label && m.mode_label !== '天梯' && m.mode_label !== '普通匹配'" class="match-mode">{{ m.mode_label }}</span>
                 <span class="match-date">{{ formatTime(m.start_time) }}</span>
               </div>
             </div>
@@ -619,4 +594,5 @@ function formatTime(ts: number) {
 .match-meta {
   display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--ink-3); font-weight: 500;
 }
+.match-mode { color: var(--accent); font-weight: 600; white-space: nowrap; }
 </style>

@@ -57,20 +57,15 @@ export const api = {
     return request(`/analysis/${matchId}/cache`)
   },
   async analyze(matchId, provider, model) {
-    await ensureLogin()
     // 后端可能需要等 OpenDota 解析 replay (最长 ~40s) 再调 AI, 放宽超时
     return request('/analyze', {
       method: 'POST',
-      body: JSON.stringify({ match_id: matchId, provider, model, openid: getOpenid() }),
+      body: JSON.stringify({ match_id: matchId, provider, model }),
       timeout: 240000,
     })
   },
   getProviders() {
     return request('/providers')
-  },
-  async getQuota() {
-    await ensureLogin()
-    return request(`/quota?openid=${getOpenid()}`)
   },
   getSharedAnalysis(shareId) {
     return request(`/share/${shareId}`)
@@ -78,9 +73,8 @@ export const api = {
   getCachedSmurf(playerId) {
     return request(`/smurf-check/${playerId}/cache`)
   },
-  async smurfCheck(playerId) {
-    await ensureLogin()
-    return request(`/smurf-check/${playerId}?openid=${getOpenid()}`, { timeout: 60000 })
+  smurfCheck(playerId) {
+    return request(`/smurf-check/${playerId}`, { timeout: 60000 })
   },
   async bindSteam(steamInput) {
     await ensureLogin()

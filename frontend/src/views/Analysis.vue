@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted, computed } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { useRoute } from 'vue-router'
 import {
   api,
   getCachedAnalysisLocal,
@@ -14,7 +14,6 @@ import Timeline from '../components/Timeline.vue'
 
 const props = defineProps<{ matchId: string }>()
 const route = useRoute()
-const router = useRouter()
 
 const result = ref<AnalysisResult | null>(null)
 const loading = ref(true)
@@ -25,7 +24,6 @@ const cacheHint = ref('')
 
 // ── 小号检测 ──
 const smurfChecking = ref(false)
-const smurfConfirming = ref(false)
 const smurfResult = ref<SmurfResult | null>(null)
 const smurfError = ref('')
 const smurfExpanded = ref(false)
@@ -60,18 +58,7 @@ function endSmurfLoading() {
 
 onUnmounted(endSmurfLoading)
 
-async function confirmAnalysisQuota(): Promise<boolean> {
-  try {
-    const quota = await api.getQuota()
-    const remaining = quota?.remaining ?? quota?.analysis_remaining ?? 0
-    const message = remaining > 0
-      ? `本次比赛分析会消耗 1 次机会，今天还剩 ${remaining} 次。确定继续吗？`
-      : '今天 3 次新分析机会已用完，已分析过的比赛仍可直接查看。是否继续尝试？'
-    return window.confirm(message)
-  } catch {
-    return true
-  }
-}
+const LOCAL_CACHE_HINT = '已展示本机保存的分析结果'
 
 function applyResult(value: AnalysisResult, hint: string) {
   result.value = value
@@ -79,19 +66,12 @@ function applyResult(value: AnalysisResult, hint: string) {
   cacheHint.value = hint
 }
 
-function loadLocalAnalysis(matchId: number): boolean {
-  const local = getCachedAnalysisLocal(matchId)
-  if (!local) return false
-  applyResult(local, '已使用本地缓存，不消耗今日分析次数')
-  return true
-}
-
 async function loadSharedAnalysis(matchId: number): Promise<boolean> {
   try {
     const cached = await api.getCachedAnalysis(matchId)
     if (cached?.share_id) {
       setCachedAnalysisLocal(matchId, cached)
-      applyResult(cached, cached.message || '已使用共享缓存，不消耗今日分析次数')
+      applyResult(cached, cached.message || '本场已有分析结果，直接为你呈现')
       return true
     }
   } catch {}
@@ -106,23 +86,27 @@ onMounted(async () => {
     return
   }
 
-  if (loadLocalAnalysis(matchId)) {
+  const local = getCachedAnalysisLocal(matchId)
+  if (local && !local.degraded) {
     loading.value = false
+    applyResult(local, LOCAL_CACHE_HINT)
     return
   }
 
+  // 本地只有降级结果 (replay 当时没解析完) 时先问服务端有没有完整版, 有就升级
   if (await loadSharedAnalysis(matchId)) {
     loading.value = false
     return
   }
 
-  const provider = (route.query.provider as string) || undefined
-  const model = (route.query.model as string) || undefined
-  if (!(await confirmAnalysisQuota())) {
+  if (local) {
     loading.value = false
-    router.push('/')
+    applyResult(local, LOCAL_CACHE_HINT)
     return
   }
+
+  const provider = (route.query.provider as string) || undefined
+  const model = (route.query.model as string) || undefined
   try {
     loading.value = true
     result.value = await api.analyze(matchId, provider, model)
@@ -130,7 +114,7 @@ onMounted(async () => {
       activeTeam.value = result.value.radiant_win ? 'dire' : 'radiant'
       setCachedAnalysisLocal(matchId, result.value)
       cacheHint.value = result.value.cached
-        ? (result.value.message || '已使用共享缓存，不消耗今日分析次数')
+        ? (result.value.message || '本场已有分析结果，直接为你呈现')
         : ''
     }
   } catch (e: any) {
@@ -181,23 +165,9 @@ function formatDuration(sec: number) {
   return `${m}:${s.toString().padStart(2, '0')}`
 }
 
-async function confirmSmurfQuota(): Promise<boolean> {
-  try {
-    const quota = await api.getQuota()
-    const remaining = quota?.remaining ?? quota?.analysis_remaining ?? 0
-    if (remaining <= 0) {
-      window.alert('今天 3 次分析机会已用完，明天再来。')
-      return false
-    }
-    return window.confirm(`本次小号检测会消耗 1 次机会，今天还剩 ${remaining} 次。确定继续吗？`)
-  } catch {
-    return true
-  }
-}
-
 async function checkSmurf() {
   const now = Date.now()
-  if (smurfChecking.value || smurfConfirming.value || now - smurfLastRunAt < 600) return
+  if (smurfChecking.value || now - smurfLastRunAt < 600) return
   const mvpAccountId = result.value?.mvp?.account_id
   if (!mvpAccountId) {
     smurfError.value = '无法获取MVP的玩家ID'
@@ -205,22 +175,16 @@ async function checkSmurf() {
   }
 
   smurfLastRunAt = now
-  smurfConfirming.value = true
+  // 已有检测结果就直接展示, 省掉一次重新计算
   try {
-    try {
-      const cached = await api.getCachedSmurf(mvpAccountId)
-      if (cached?.score !== undefined) {
-        smurfResult.value = cached
-        smurfExpanded.value = false
-        smurfCacheHint.value = cached.message || '已使用小号检测缓存，不消耗今日次数'
-        return
-      }
-    } catch {}
-
-    if (!(await confirmSmurfQuota())) return
-  } finally {
-    smurfConfirming.value = false
-  }
+    const cached = await api.getCachedSmurf(mvpAccountId)
+    if (cached?.score !== undefined) {
+      smurfResult.value = cached
+      smurfExpanded.value = false
+      smurfCacheHint.value = cached.message || '已展示该玩家已有的检测结果'
+      return
+    }
+  } catch {}
 
   const seq = ++smurfRequestSeq
   smurfChecking.value = true
@@ -233,7 +197,7 @@ async function checkSmurf() {
     const result = await api.smurfCheck(mvpAccountId)
     if (seq === smurfRequestSeq) {
       smurfResult.value = result
-      smurfCacheHint.value = result.cached ? (result.message || '已使用缓存，不消耗次数') : ''
+      smurfCacheHint.value = result.cached ? (result.message || '') : ''
     }
   } catch (e: any) {
     if (seq === smurfRequestSeq) smurfError.value = e.message || '检测失败'
@@ -308,9 +272,9 @@ function smurfScoreColor(score: number): string {
               <button
                 class="smurf-btn"
                 @click="checkSmurf"
-                :disabled="smurfChecking || smurfConfirming"
+                :disabled="smurfChecking"
               >
-                🔍 {{ smurfChecking || smurfConfirming ? '检测中...' : '这人是小号吗？' }}
+                🔍 {{ smurfChecking ? '检测中...' : '这人是小号吗？' }}
               </button>
               <div v-if="smurfChecking" class="smurf-loading-inline" aria-live="polite">
                 <span class="smurf-inline-spinner"></span>

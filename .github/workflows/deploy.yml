@@ -1,0 +1,111 @@
+name: Deploy to ECS
+
+# push 到 main 时按改动的目录决定重建哪些服务; 也可以手动触发强制重建。
+# 构建发生在 ECS 上 (git pull + docker compose build), 不需要镜像仓库。
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'backend/**'
+      - 'frontend/**'
+      - 'nginx/**'
+      - 'docker-compose.yml'
+  workflow_dispatch:
+    inputs:
+      services:
+        description: "要重建的服务 (auto = 按本次 pull 下来改动的目录判断)"
+        type: choice
+        options: [auto, backend, frontend, all]
+        default: auto
+
+# 同一时间只允许一个部署, 连续 push 排队执行而不是并发 ssh 上去互相踩
+concurrency:
+  group: deploy-ecs
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy via SSH
+        uses: appleboy/ssh-action@v1
+        env:
+          SERVICES: ${{ github.event.inputs.services || 'auto' }}
+        with:
+          host: ${{ secrets.ECS_HOST }}
+          username: ${{ secrets.ECS_USER }}
+          key: ${{ secrets.ECS_KEY }}
+          command_timeout: 30m
+          envs: SERVICES
+          script: |
+            set -eu
+            cd /var/www/dota2-analyzer
+
+            # 记下部署前的 commit: 出问题时可以按它回滚
+            git fetch origin main
+            [ "$(git rev-parse --abbrev-ref HEAD)" = "main" ] || git checkout main
+            before=$(git rev-parse HEAD)
+            git merge --ff-only origin/main
+            after=$(git rev-parse HEAD)
+            changed=$(git diff --name-only "$before" "$after")
+            echo "commit: $before -> $after"
+            if [ -n "$changed" ]; then printf 'changed files:\n%s\n' "$changed"; fi
+
+            # 决定重建哪些服务。nginx 配置是挂载进 frontend 容器的, 改了要重载 nginx
+            case "$SERVICES" in
+              all) services="backend frontend" ;;
+              backend|frontend) services="$SERVICES" ;;
+              *)
+                services=""
+                if [ -z "$changed" ]; then
+                  services="backend frontend"
+                else
+                  echo "$changed" | grep -qE '^(backend/|docker-compose\.yml$)' && services="$services backend"
+                  echo "$changed" | grep -qE '^(frontend/|nginx/|docker-compose\.yml$)' && services="$services frontend"
+                fi
+                ;;
+            esac
+            services=$(echo $services)
+            if [ -z "$services" ]; then echo "nothing to deploy"; exit 0; fi
+            echo "services: $services"
+
+            # 先 backend 再 frontend: 前端构建失败 (比如 vue-tsc 类型错误) 不应该挡住后端上线
+            deploy_backend() {
+              docker compose build backend
+              docker compose up -d backend
+              # 用容器自带的 python 探活, 不依赖宿主机装没装 curl
+              for _ in $(seq 1 30); do
+                if docker compose exec -T backend python -c "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3).status == 200 else 1)" 2>/dev/null; then
+                  echo "backend healthy"; return 0
+                fi
+                sleep 2
+              done
+              echo "!! backend health check failed (previous commit: $before)"
+              docker compose logs --tail=50 backend
+              return 1
+            }
+            deploy_frontend() {
+              docker compose build frontend
+              docker compose up -d frontend
+              if ! docker compose exec -T frontend wget -qO- http://127.0.0.1/ >/dev/null; then
+                echo "!! frontend not serving (previous commit: $before)"
+                docker compose logs --tail=50 frontend
+                return 1
+              fi
+              if echo "$changed" | grep -qE '^nginx/'; then
+                docker compose exec -T frontend nginx -s reload
+                echo "nginx reloaded"
+              fi
+              echo "frontend serving"
+            }
+
+            for s in $services; do
+              case "$s" in
+                backend) deploy_backend ;;
+                frontend) deploy_frontend ;;
+              esac
+            done
+
+            docker image prune -f
+            docker compose ps
+            echo "deployed: $services (previous commit: $before)"

@@ -15,14 +15,13 @@ const matchId = ref('')
 const result = ref(null)
 const loading = ref(true)
 const error = ref('')
-const limitReached = ref(false)
 const activeTeam = ref('radiant')
 const loadingText = ref('正在查阅比赛录像...')
 const cacheHint = ref('')
+const LOCAL_CACHE_HINT = '已展示本机保存的分析结果'
 
 // ── 小号检测 ──
 const smurfChecking = ref(false)
-const smurfConfirming = ref(false)
 const smurfResult = ref(null)
 const smurfError = ref('')
 const smurfExpanded = ref(false)
@@ -70,35 +69,10 @@ onUnmounted(() => {
   endSmurfLoading()
 })
 
-function showQuotaModal(remaining, kind = 'analysis') {
-  const label = kind === 'analysis' ? '比赛分析' : '小号检测'
-  const isExhaustedAnalysis = kind === 'analysis' && remaining <= 0
-  return new Promise((resolve) => {
-    uni.showModal({
-      title: '今日分析机会',
-      content: isExhaustedAnalysis
-        ? '今天 3 次新分析机会已用完，已分析过的比赛仍可直接查看。是否继续？'
-        : `本次${label}会消耗 1 次机会，今天还剩 ${remaining} 次。`,
-      confirmText: isExhaustedAnalysis ? '继续查看' : (kind === 'analysis' ? '继续分析' : '继续检测'),
-      cancelText: '先不',
-      success: (res) => resolve(!!res.confirm),
-      fail: () => resolve(false),
-    })
-  })
-}
-
 function applyResult(value, hint) {
   result.value = value
   activeTeam.value = value.radiant_win ? 'dire' : 'radiant'
   cacheHint.value = hint
-}
-
-function loadLocalAnalysis(matchIdNumber) {
-  const local = getCachedAnalysisLocal(matchIdNumber)
-  if (!local) return false
-  loading.value = false
-  applyResult(local, '已使用本地缓存，不消耗今日分析次数')
-  return true
 }
 
 async function loadSharedAnalysis(matchIdNumber) {
@@ -107,7 +81,7 @@ async function loadSharedAnalysis(matchIdNumber) {
     if (cached && cached.share_id) {
       setCachedAnalysisLocal(matchIdNumber, cached)
       loading.value = false
-      applyResult(cached, cached.message || '已使用共享缓存，不消耗今日分析次数')
+      applyResult(cached, cached.message || '本场已有分析结果，直接为你呈现')
       return true
     }
   } catch (e) {}
@@ -122,28 +96,22 @@ async function initializeAnalysis(provider, model) {
     return
   }
 
-  if (loadLocalAnalysis(matchIdNumber)) return
-  if (await loadSharedAnalysis(matchIdNumber)) return
-  promptBeforeAnalyze(provider, model)
-}
-
-async function promptBeforeAnalyze(provider, model) {
-  try {
-    const quota = await api.getQuota()
-    const remaining = quota && typeof quota.remaining === 'number'
-      ? quota.remaining
-      : (quota && typeof quota.analysis_remaining === 'number' ? quota.analysis_remaining : 0)
+  const local = getCachedAnalysisLocal(matchIdNumber)
+  if (local && !local.degraded) {
     loading.value = false
-    const confirmed = await showQuotaModal(remaining, 'analysis')
-    if (confirmed) {
-      doAnalyze(provider, model)
-    } else {
-      goHome()
-    }
-  } catch (e) {
-    // 额度查询失败时不阻断分析，由分析接口最终兜底。
-    doAnalyze(provider, model)
+    applyResult(local, LOCAL_CACHE_HINT)
+    return
   }
+
+  // 本地只有降级结果 (replay 当时没解析完) 时先问服务端有没有完整版, 有就升级
+  if (await loadSharedAnalysis(matchIdNumber)) return
+  if (local) {
+    loading.value = false
+    applyResult(local, LOCAL_CACHE_HINT)
+    return
+  }
+
+  doAnalyze(provider, model)
 }
 
 async function doAnalyze(provider, model) {
@@ -155,16 +123,12 @@ async function doAnalyze(provider, model) {
       activeTeam.value = result.value.radiant_win ? 'dire' : 'radiant'
       setCachedAnalysisLocal(parseInt(matchId.value), result.value)
       cacheHint.value = result.value.cached
-        ? (result.value.message || '已使用共享缓存，不消耗今日分析次数')
+        ? (result.value.message || '本场已有分析结果，直接为你呈现')
         : ''
       drawShareCard(result.value.scapegoat, result.value.mvp).then(p => { shareImagePath.value = p })
     }
   } catch (e) {
-    const msg = e.message || '分析失败'
-    if (msg.includes('429') || msg.includes('用完') || msg.includes('明天再来')) {
-      limitReached.value = true
-      uni.showToast({ title: '今天 3 次分析机会已用完，明天再来！', icon: 'none', duration: 2500 })
-    } else { error.value = msg }
+    error.value = e.message || '分析失败'
   } finally { loading.value = false; if (_textTimer) { clearInterval(_textTimer); _textTimer = null } }
 }
 
@@ -197,37 +161,21 @@ function smurfColor(score){if(score>=0.70)return'var(--down)';if(score>=0.55)ret
 
 async function checkSmurf() {
   const now = Date.now()
-  if(smurfChecking.value || smurfConfirming.value || now - smurfLastRunAt < 600)return
+  if(smurfChecking.value || now - smurfLastRunAt < 600)return
   const aid = result.value?.mvp?.account_id
   if(!aid){smurfError.value='无法获取MVP的玩家ID';return}
 
   smurfLastRunAt = now
-  smurfConfirming.value = true
+  // 已有检测结果就直接展示, 省掉一次重新计算
   try {
-    try {
-      const cached = await api.getCachedSmurf(aid)
-      if (cached && typeof cached.score === 'number') {
-        smurfResult.value = cached
-        smurfExpanded.value = false
-        smurfCacheHint.value = cached.message || '已使用小号检测缓存，不消耗今日次数'
-        return
-      }
-    } catch (e) {}
-
-    const quota = await api.getQuota()
-    const remaining = quota && typeof quota.remaining === 'number'
-      ? quota.remaining
-      : (quota && typeof quota.analysis_remaining === 'number' ? quota.analysis_remaining : 0)
-    if (remaining <= 0) {
-      uni.showToast({ title: '今天 3 次分析机会已用完，明天再来！', icon: 'none', duration: 2500 })
+    const cached = await api.getCachedSmurf(aid)
+    if (cached && typeof cached.score === 'number') {
+      smurfResult.value = cached
+      smurfExpanded.value = false
+      smurfCacheHint.value = cached.message || '已展示该玩家已有的检测结果'
       return
     }
-    if (!(await showQuotaModal(remaining, 'smurf'))) return
-  } catch (e) {
-    // 额度查询失败时不阻断，由后端接口最终兜底。
-  } finally {
-    smurfConfirming.value = false
-  }
+  } catch (e) {}
 
   const seq = ++smurfRequestSeq
   smurfChecking.value=true;smurfError.value='';smurfResult.value=null;smurfExpanded.value=false;smurfCacheHint.value=''
@@ -236,7 +184,7 @@ async function checkSmurf() {
     const result = await api.smurfCheck(aid)
     if (seq === smurfRequestSeq) {
       smurfResult.value = result
-      smurfCacheHint.value = result.cached ? (result.message || '已使用缓存，不消耗次数') : ''
+      smurfCacheHint.value = result.cached ? (result.message || '') : ''
     }
   } catch(e) {
     if (seq === smurfRequestSeq) smurfError.value = e.message || '检测失败'
@@ -273,7 +221,6 @@ onShareAppMessage(() => {
       <text class="loading-patience">局势复杂，请耐心等候...</text>
     </view></view>
 
-    <view v-else-if="limitReached" class="error-state container"><text class="limit-icon">⏳</text><text class="error-msg">今天 3 次分析机会已用完</text><text class="limit-hint">已分析过的比赛仍可直接查看</text><view class="btn btn-back" @click="goHome"><text>返回首页</text></view></view>
     <view v-else-if="error" class="error-state container"><text class="error-msg">{{ error }}</text><view class="btn btn-back" @click="goHome"><text>返回首页</text></view></view>
 
     <template v-else-if="result">
@@ -283,7 +230,7 @@ onShareAppMessage(() => {
         <text v-if="result.game_summary" class="game-summary">{{ result.game_summary }}</text>
         <view class="hero-cards">
           <view class="hero-card sg-card"><view class="card-badge sg-badge"><text>🤡 背锅侠</text></view><PlayerCard :player="result.scapegoat" /><text class="card-reason">{{ result.scapegoat.reason }}</text></view>
-          <view class="hero-card mvp-card"><view class="card-badge mvp-badge"><text>🏆 MVP</text></view><PlayerCard :player="result.mvp" /><text class="card-reason">{{ result.mvp.reason }}</text><view class="smurf-action"><view class="smurf-btn" @click="checkSmurf"><text>🔍 {{ smurfChecking || smurfConfirming ?'检测中...':'这人是小号吗？' }}</text></view><view v-if="smurfChecking || smurfConfirming" class="smurf-checking"><view class="smurf-checking-spinner"></view><text>{{ smurfLoadingText }}</text></view><text v-if="smurfError" class="smurf-error-inline">{{ smurfError }}</text></view><view v-if="smurfResult" class="smurf-inline"><view class="smurf-inline-score"><text class="smurf-inline-num" :style="{color:smurfColor(smurfResult.score)}">{{ Math.round(smurfResult.score*100) }}%</text><text class="smurf-inline-label" :style="{color:smurfColor(smurfResult.score)}">{{ smurfLabel(smurfResult.score) }}</text></view><text class="smurf-inline-roast">{{ smurfResult.roast }}</text><text v-if="smurfCacheHint" class="smurf-cache-hint">{{ smurfCacheHint }}</text><view v-if="smurfExpanded" class="smurf-inline-details"><view v-for="s in smurfResult.signals" :key="s.label" class="smurf-inline-signal"><text class="sis-label">{{ s.label }}</text><text class="sis-value">{{ s.value }}</text></view></view><view class="smurf-toggle" @click="smurfExpanded=!smurfExpanded"><text>{{ smurfExpanded?'收起 ▲':'展开 ▼' }}</text></view></view></view>
+          <view class="hero-card mvp-card"><view class="card-badge mvp-badge"><text>🏆 MVP</text></view><PlayerCard :player="result.mvp" /><text class="card-reason">{{ result.mvp.reason }}</text><view class="smurf-action"><view class="smurf-btn" @click="checkSmurf"><text>🔍 {{ smurfChecking ?'检测中...':'这人是小号吗？' }}</text></view><view v-if="smurfChecking" class="smurf-checking"><view class="smurf-checking-spinner"></view><text>{{ smurfLoadingText }}</text></view><text v-if="smurfError" class="smurf-error-inline">{{ smurfError }}</text></view><view v-if="smurfResult" class="smurf-inline"><view class="smurf-inline-score"><text class="smurf-inline-num" :style="{color:smurfColor(smurfResult.score)}">{{ Math.round(smurfResult.score*100) }}%</text><text class="smurf-inline-label" :style="{color:smurfColor(smurfResult.score)}">{{ smurfLabel(smurfResult.score) }}</text></view><text class="smurf-inline-roast">{{ smurfResult.roast }}</text><text v-if="smurfCacheHint" class="smurf-cache-hint">{{ smurfCacheHint }}</text><view v-if="smurfExpanded" class="smurf-inline-details"><view v-for="s in smurfResult.signals" :key="s.label" class="smurf-inline-signal"><text class="sis-label">{{ s.label }}</text><text class="sis-value">{{ s.value }}</text></view></view><view class="smurf-toggle" @click="smurfExpanded=!smurfExpanded"><text>{{ smurfExpanded?'收起 ▲':'展开 ▼' }}</text></view></view></view>
         </view>
         <view class="team-tabs">
           <view :class="['team-tab','radiant',{active:activeTeam==='radiant'}]" @click="activeTeam='radiant'"><view class="team-dot radiant-dot"><view class="dot-inner"></view></view><text>天辉</text><text v-if="result.radiant_win" class="crown">WIN</text></view>
@@ -317,8 +264,6 @@ onShareAppMessage(() => {
 .loading-patience{font-size:22rpx;color:var(--ink-3);margin-top:8rpx}
 .error-state{text-align:center;padding:160rpx 40rpx 120rpx}
 .error-msg{color:var(--red);margin-bottom:24rpx;font-size:28rpx;display:block}
-.limit-icon{font-size:80rpx;display:block;margin-bottom:24rpx}
-.limit-hint{color:var(--ink-3);font-size:24rpx;display:block;margin-bottom:32rpx;line-height:1.6}
 .btn-back{display:inline-flex;align-items:center;padding:20rpx 48rpx;border-radius:var(--r-sm);font-size:26rpx;font-weight:600;border:1px solid var(--border);background:var(--bg);color:var(--text-primary)}
 .match-overview{display:flex;justify-content:space-between;align-items:center;padding:32rpx 40rpx;background:var(--bg);border:1px solid var(--border);border-radius:var(--r);margin-bottom:40rpx}
 .cache-hint{text-align:center;font-size:22rpx;color:var(--accent);background:var(--accent-soft);padding:12rpx 20rpx;border-radius:var(--r-sm);margin:-16rpx 0 32rpx;display:block}

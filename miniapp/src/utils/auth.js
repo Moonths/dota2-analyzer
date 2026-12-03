@@ -48,7 +48,7 @@ export async function login() {
       return res.data.openid
     }
   } catch (e) {
-    // 登录失败时降级，但保持同一个设备 ID，避免每日额度被反复重置。
+    // 登录失败时降级，但保持同一个设备 ID，保证同一台设备始终是同一个身份。
   }
 
   const cached = loadFallbackOpenid()

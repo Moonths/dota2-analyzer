@@ -18,7 +18,7 @@ from pydantic import BaseModel
 
 from database.db import get_db
 from services.steam import rank_name
-from services.opendota import get_match, get_heroes
+from services.opendota import get_match_or_request, get_heroes
 from services.hero_cn import cn_name
 from services.cache import cache_get_json, cache_set_json, cache_delete_json
 
@@ -667,11 +667,12 @@ async def _fetch_and_persist_match(
     覆盖语义: 同一约战只保留一场比赛，录入新场前清掉旧的。
     """
     try:
-        data = await get_match(match_id)
+        # 自定义房间 (约战内战) 不在公开匹配历史里, OpenDota 要先收到请求才会去拉; 404 不能直接当失败
+        data = await get_match_or_request(match_id, wait_rounds=6)
     except Exception:
         raise HTTPException(status_code=502, detail="拉取比赛数据失败，请确认比赛ID正确且为公开比赛")
     if not data or not data.get("players"):
-        raise HTTPException(status_code=400, detail="该比赛ID无数据，可能是私企/未公开")
+        raise HTTPException(status_code=400, detail="该比赛ID无数据：比赛不存在，或自定义房间的录像已过期/设为私密")
 
     heroes = await get_heroes()
     radiant_win = data.get("radiant_win", False)

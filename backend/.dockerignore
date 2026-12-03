@@ -1,0 +1,8 @@
+# 构建上下文里不要带的东西。服务器上 backend/data 就是生产库的挂载目录,
+# 没有 .dockerignore 时 COPY . . 会把整个生产库烤进镜像层。
+venv/
+data/
+__pycache__/
+*.pyc
+.env
+.git
