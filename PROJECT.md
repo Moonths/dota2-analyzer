@@ -82,8 +82,13 @@ work/dota2-analyzer/
 ### 游戏模式 (opendota.match_mode)
 - 模式标签先看 game_mode 再看 lobby_type: 加速模式 lobby_type=0, 只看 lobby 会被当成普通匹配
 - 加速模式: OpenDota 收录但不一定自动解析, 分析时会提交解析 (通常几秒完成); AI 上下文会说明是加速局并跳过普通模式基准表
-- 自定义房间 (约战内战): 不在公开匹配历史里, OpenDota 要收到 POST /request 才会去 Steam 拉详情和录像;
-  get_match_or_request 在 404 时自动提交并轮询 (分析接口等 50 秒, 约战挂比赛等 30 秒); 录像过期就拿不到
+- 自定义房间 (约战内战): 普通的自定义房间 Valve 不对第三方公开 (不进 Steam 比赛历史, OpenDota 也拿不到),
+  录像还在也分析不了; 只有带联赛凭证的房间 OpenDota 才有数据
+- OpenDota 库里已有但没解析的比赛: get_match_or_request 在 404 时自动提交 POST /request 并轮询
+  (分析接口等 50 秒, 约战挂比赛等 30 秒)。被拒 (400, 它没有这场比赛) 抛 MatchNotRequestable, 接口回 404 说明原因;
+  已受理但没等到回 409, 提示稍后再试
+- Steam 的 GetMatchDetails 接口已失效 (Valve 对所有 ID 返回 500), OpenDota 不再按比赛 ID 去 Steam 拉新比赛,
+  所以 POST /request 只对它库里已有的比赛有效; 某个玩家的比赛列表新不新, 取决于有没有人在 OpenDota 上刷新过他
 - 比赛列表每项带 game_mode / lobby_type / mode_label, 非天梯/普通的模式前端显示标签
 
 ### 前端交互
@@ -98,6 +103,8 @@ work/dota2-analyzer/
   位置判定回退到英雄表, AI 上下文也相应变薄; 解析后 (~147 个字段) 这些都有
 - replay 解析最多等 40 秒, 超时就用现有数据降级 (时间线只有一血+终局), 结果标记 degraded, 不写永久缓存
 - OpenDota 偶发 522 Cloudflare 超时 (已加重试+友好提示)
+- 普通自定义房间 (约战内战) 分析不了: Valve 不公开数据, OpenDota 拿不到, 与录像是否过期无关
+  (2026-12-25 实测, 回归测试见 backend/tests/test_match_request.py); 约战的"挂比赛"对这类房间同样不成立
 - HERO_POSITION 已按当前版本手动校准过一轮 (67 个英雄), 版本更替后仍可能漂移; 有分路数据时以分路为准
 - 取消每日额度后没有调用频率限制, 只靠比赛级缓存去重; 如遇刷量需要再加 per-IP 限流
 
@@ -108,7 +115,7 @@ make dev        # 一键启动 (backend :8000 + frontend :5173)
 make dev-backend  # 仅后端
 make dev-frontend # 仅前端
 make build       # 仅构建前端
-make check       # 和 CI 同一套检查 (后端编译+冒烟 / Web 类型检查+构建 / 小程序构建), 发 PR 前先跑
+make check       # 和 CI 同一套检查 (后端编译+冒烟+单元测试 / Web 类型检查+构建 / 小程序构建), 发 PR 前先跑
 ```
 
 ## 部署
@@ -118,7 +125,7 @@ docker-compose up -d               # 默认暴露 8080 端口
 ```
 
 ### PR 检查 (.github/workflows/ci.yml)
-- 开 PR 到 main 时触发, 只构建不部署: Backend (pip install + compileall + smoke_test.py + compose 文件校验)、
+- 开 PR 到 main 时触发, 只构建不部署: Backend (pip install + compileall + smoke_test.py + unittest + compose 文件校验)、
   Web frontend (npm ci + vue-tsc + vite build)、Miniapp (npm ci + build:mp-weixin), 三个 job 并行
 - 要让它真正挡住合并, 需要在仓库 Settings → Branches 给 main 开分支保护, 勾选 Require status checks 并选中这三个 job 名
 - 直接 push 到 main 不会跑 CI, 只走部署

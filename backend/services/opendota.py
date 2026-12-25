@@ -86,19 +86,39 @@ async def get_match(match_id: int, retries: int = 3) -> dict:
     return await _request(f"{BASE_URL}/matches/{match_id}", retries=retries, timeout=20.0)
 
 
-async def get_match_or_request(match_id: int, wait_rounds: int = 10, interval: float = 5.0) -> Optional[dict]:
-    """拉比赛详情; OpenDota 没有 (404) 时提交一次抓取请求并轮询, 等不到返回 None。
+class MatchNotRequestable(Exception):
+    """OpenDota 没有这场比赛, 并且拒绝受理解析请求 (POST /request 返回 400)。
 
-    自定义房间 (约战/内战) 不在公开匹配历史里, OpenDota 只有在有人请求过之后
-    才会去 Steam 拉详情和 replay, 所以 404 不代表比赛不存在。
+    OpenDota 只能补解析它库里已有的比赛: Steam 的 GetMatchDetails 接口已失效,
+    OpenDota 不再按比赛 ID 去 Steam 拉新比赛。普通自定义房间 (没有联赛凭证的
+    约战/内战) Valve 不对第三方公开, 进不了它的库, 所以对这类比赛是永久拒绝;
+    比赛 ID 写错也是同样的响应, 两者从 OpenDota 这边分不出来。
+    """
+
+    def __init__(self, match_id: int):
+        super().__init__(f"OpenDota 没有比赛 {match_id} 的数据, 拒绝受理解析请求")
+        self.match_id = match_id
+
+
+async def get_match_or_request(match_id: int, wait_rounds: int = 10, interval: float = 5.0) -> Optional[dict]:
+    """拉比赛详情; OpenDota 没有 (404) 时提交一次解析请求并轮询。
+
+    返回 None: 请求已受理, 但等了 wait_rounds 轮还没解析完 (稍后重试即可)。
+    抛 MatchNotRequestable: OpenDota 拒绝受理, 这场比赛它拿不到。
+    抛 httpx.HTTPStatusError: 限流 (429) 或上游故障 (5xx)。
     """
     try:
         return await get_match(match_id)
     except httpx.HTTPStatusError as e:
         if e.response.status_code != 404:
             raise
-    if not await request_parse(match_id):
-        return None
+    resp = await request_parse(match_id)
+    if resp is not None:
+        if resp.status_code in TRANSIENT_STATUS_CODES:
+            resp.raise_for_status()
+        if resp.status_code not in (200, 201, 202):
+            raise MatchNotRequestable(match_id)
+    # 网络异常 (resp is None) 时也照常轮询, 说不定之前已经有人提交过
     for _ in range(wait_rounds):
         await asyncio.sleep(interval)
         try:
@@ -123,6 +143,7 @@ GAME_MODE_NAMES = {
 LOBBY_TYPE_NAMES = {
     -1: "未知", 0: "普通匹配", 1: "自定义房间", 2: "锦标赛", 3: "教程",
     4: "人机合作", 5: "天梯组排", 6: "天梯单排", 7: "天梯", 8: "中路1v1", 9: "Battle Cup",
+    10: "人机对战", 11: "观战", 12: "活动模式", 13: "试炼", 14: "新手", 15: "精选对局",
 }
 
 
@@ -154,23 +175,29 @@ def match_mode(lobby_type, game_mode) -> tuple[str, str]:
         return "人机合作", "人机合作 (打电脑)"
     if lobby_type == 2:
         return "锦标赛", "锦标赛/联赛房间"
-    return LOBBY_TYPE_NAMES.get(lobby_type, "普通匹配"), "普通匹配 (非排位)"
+    label = LOBBY_TYPE_NAMES.get(lobby_type, "普通匹配")
+    return label, f"{label} (非排位)"
 
 
-async def request_parse(match_id: int) -> bool:
+def is_parse_accepted(resp: Optional[httpx.Response]) -> bool:
+    """POST /request 是否受理 (网络异常时 resp 为 None, 算没受理)。"""
+    return resp is not None and resp.status_code in (200, 201, 202)
+
+
+async def request_parse(match_id: int) -> Optional[httpx.Response]:
     """提交 replay 解析任务 (objectives/teamfights 等日志数据需要解析后才有)。
 
-    正确端点是 POST /request/{match_id} (免费档消耗 10 个限速单位),
-    解析异步进行, 返回是否成功提交。
+    正确端点是 POST /request/{match_id} (免费档消耗 10 个限速单位), 解析异步进行。
+    返回 OpenDota 的响应: 2xx 表示已受理, 400 表示它没有这场比赛 (见 MatchNotRequestable);
+    网络异常返回 None。调用方用 is_parse_accepted 判断是否受理。
     """
     try:
         async with httpx.AsyncClient(timeout=20.0) as client:
-            resp = await client.post(
+            return await client.post(
                 f"{BASE_URL}/request/{match_id}", headers=HEADERS
             )
-            return resp.status_code in (200, 201, 202)
     except Exception:
-        return False
+        return None
 
 
 async def get_player(player_id: int) -> dict:
