@@ -136,6 +136,8 @@ docker-compose up -d               # 默认暴露 8080 端口
 - 构建发生在 ECS 上 (git merge --ff-only + docker compose build), 不需要镜像仓库; 用的 secrets 还是 ECS_HOST / ECS_USER / ECS_KEY
 - 顺序先 backend 再 frontend, 各自带健康检查 (backend 等 /api/health 最多 60 秒, frontend 请求首页); 失败即中止并打印上一个 commit 便于回滚
 - Actions 页面可以手动触发 (auto / backend / frontend / all), 比如改了服务器上的 .env 后想强制重建
+- 健康检查都是轮询 (backend 最多 60 秒, frontend 最多 30 秒): 容器 Started 不代表已经在监听。
+  改这段脚本后先跑 `bash scripts/deploy_sandbox.sh` (假 docker, 不碰服务器) 验证重建范围和健康检查
 - 小程序不走这里: `npm run build:mp-weixin` 后用微信开发者工具上传 (或 miniprogram-ci, 需要在微信公众平台生成上传密钥)
 
 ### 小程序服务器域名
