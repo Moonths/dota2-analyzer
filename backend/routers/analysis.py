@@ -21,7 +21,14 @@ from services.cache import (
     cache_set_json,
     resource_lock,
 )
-from services.opendota import friendly_error, get_match, get_match_or_request, request_parse
+from services.opendota import (
+    MatchNotRequestable,
+    friendly_error,
+    get_match,
+    get_match_or_request,
+    is_parse_accepted,
+    request_parse,
+)
 
 router = APIRouter(prefix="/api", tags=["analysis"])
 
@@ -31,6 +38,15 @@ PARSE_WAIT_ROUNDS = 8   # 解析轮询次数
 PARSE_WAIT_INTERVAL = 5  # 每轮间隔秒数
 
 CACHE_HINT = "本场已有分析结果，直接为你呈现"
+
+# OpenDota 拒绝受理: 它没有这场比赛。普通自定义房间是 Valve 不对第三方公开,
+# 录像还在也解析不了, 所以别把原因说成"录像过期"
+NOT_REQUESTABLE_DETAIL = (
+    "查不到这场比赛，OpenDota 没有它的数据。普通自定义房间（朋友开黑、约战内战）的数据 "
+    "Valve 不对外公开，录像还在也解析不了；天梯、普通匹配、加速模式可以分析。也请核对一下比赛 ID。"
+)
+# 解析请求已受理, 但等了一会儿还没解析完
+PARSE_PENDING_DETAIL = "OpenDota 正在解析这场比赛的录像，通常需要几分钟，稍后再试即可"
 
 
 def _analysis_cache_key(match_id: int) -> str:
@@ -46,11 +62,11 @@ async def _ensure_parsed(match_id: int, match_data: dict) -> dict:
     """
     if match_data.get("objectives") or match_data.get("teamfights"):
         return match_data
-    submitted = await request_parse(match_id)
+    submitted = is_parse_accepted(await request_parse(match_id))
     if not submitted:
         # 提交失败重试一次 (限速常见)
         await asyncio.sleep(3)
-        submitted = await request_parse(match_id)
+        submitted = is_parse_accepted(await request_parse(match_id))
     print(f"[analyze] match {match_id} parse submitted={submitted}", flush=True)
     for i in range(PARSE_WAIT_ROUNDS):
         await asyncio.sleep(PARSE_WAIT_INTERVAL)
@@ -158,6 +174,8 @@ async def analyze_match_endpoint(req: AnalyzeRequest):
 
             try:
                 match_data = await get_match_or_request(req.match_id)
+            except MatchNotRequestable:
+                raise HTTPException(status_code=404, detail=NOT_REQUESTABLE_DETAIL)
             except httpx.HTTPStatusError as e:
                 status = e.response.status_code
                 if status in (502, 503, 504, 520, 521, 522, 523, 524, 525):
@@ -173,12 +191,9 @@ async def analyze_match_endpoint(req: AnalyzeRequest):
                 raise HTTPException(status_code=500, detail=f"无法获取比赛数据: {friendly_error(e)}")
             except Exception as e:
                 raise HTTPException(status_code=500, detail=f"无法获取比赛数据: {friendly_error(e)}")
-            # None: OpenDota 404 且提交抓取后也没等到 (比赛 ID 不存在, 或录像已过期)
+            # None: 解析请求已被 OpenDota 受理, 但 50 秒内还没解析完, 不是比赛不存在
             if not match_data:
-                raise HTTPException(
-                    status_code=404,
-                    detail="比赛不存在、尚未被 OpenDota 收录，或自定义房间的录像已过期",
-                )
+                raise HTTPException(status_code=409, detail=PARSE_PENDING_DETAIL)
 
             if not match_data.get("players"):
                 raise HTTPException(status_code=404, detail="比赛数据为空或尚未解析")

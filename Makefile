@@ -12,7 +12,7 @@ build:
 	@cd frontend && npx vite build
 # 和 CI (.github/workflows/ci.yml) 同一套检查, 发 PR 前本地先跑一遍
 check:
-	@cd backend && . venv/bin/activate && python -m compileall -q . && python smoke_test.py
+	@cd backend && . venv/bin/activate && python -m compileall -q . && python smoke_test.py && python -m unittest discover -s tests -t .
 	@cd frontend && npm run build
 	@cd miniapp && npm run build:mp-weixin
 	@echo "all checks passed"

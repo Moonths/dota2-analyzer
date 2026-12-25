@@ -25,7 +25,11 @@ function request(url, options = {}) {
         if (res.statusCode >= 200 && res.statusCode < 300) {
           resolve(res.data)
         } else {
-          const err = typeof res.data === 'string' ? res.data : JSON.stringify(res.data)
+          // 后端报错是 {"detail": "..."}; 页面直接展示 e.message, 所以在这里就拆出 detail
+          const data = res.data
+          let err = ''
+          if (data && typeof data === 'object' && typeof data.detail === 'string') err = data.detail
+          else if (typeof data === 'string') err = data
           reject(new Error(err || `HTTP ${res.statusCode}`))
         }
       },

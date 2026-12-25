@@ -1,6 +1,18 @@
 const BASE = '/api'
 const ANALYSIS_CACHE_PREFIX = 'dota2_analysis_cache_'
 
+// 后端报错是 {"detail": "..."}; 页面直接展示 e.message, 所以在这里就拆出 detail
+function errorDetail(text: string): string {
+  try {
+    const body: unknown = JSON.parse(text)
+    const detail = (body as { detail?: unknown } | null)?.detail
+    if (typeof detail === 'string') return detail
+  } catch {
+    // 不是 JSON, 原样返回
+  }
+  return text
+}
+
 async function request<T>(
   url: string,
   options: RequestInit & { timeout?: number } = {},
@@ -16,8 +28,7 @@ async function request<T>(
       signal: controller.signal,
     })
     if (!res.ok) {
-      const err = await res.text()
-      throw new Error(err || `HTTP ${res.status}`)
+      throw new Error(errorDetail(await res.text()) || `HTTP ${res.status}`)
     }
     return res.json()
   } catch (error) {
