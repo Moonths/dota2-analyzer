@@ -87,7 +87,17 @@ jobs:
             deploy_frontend() {
               docker compose build frontend
               docker compose up -d frontend
-              if ! docker compose exec -T frontend wget -qO- http://127.0.0.1/ >/dev/null; then
+              # 容器 Started 不等于 nginx 已在监听 (入口脚本还要跑一小会儿), 和 backend 一样轮询等待。
+              # 2026-12-25 只查了一次, 和 nginx 启动撞在同一秒, 误报"not serving"
+              serving=0
+              for _ in $(seq 1 15); do
+                if docker compose exec -T frontend wget -qO- http://127.0.0.1/ >/dev/null 2>&1; then
+                  serving=1
+                  break
+                fi
+                sleep 2
+              done
+              if [ "$serving" != 1 ]; then
                 echo "!! frontend not serving (previous commit: $before)"
                 docker compose logs --tail=50 frontend
                 return 1
