@@ -88,7 +88,9 @@ work/dota2-analyzer/
   (分析接口等 50 秒, 约战挂比赛等 30 秒)。被拒 (400, 它没有这场比赛) 抛 MatchNotRequestable, 接口回 404 说明原因;
   已受理但没等到回 409, 提示稍后再试
 - Steam 的 GetMatchDetails 接口已失效 (Valve 对所有 ID 返回 500), OpenDota 不再按比赛 ID 去 Steam 拉新比赛,
-  所以 POST /request 只对它库里已有的比赛有效; 某个玩家的比赛列表新不新, 取决于有没有人在 OpenDota 上刷新过他
+  所以 POST /request 只对它库里已有的比赛有效
+- OpenDota 的 /players/{id}/matches 是否及时因账号而异, 和我们后端无关: 个别长期没人刷新的号列表会落后
+  (2026-12-25 实测一个账号停在 5 周前, 而它的 recentMatches 和单场接口已有新比赛); 常玩的号一般是新的
 - 比赛列表每项带 game_mode / lobby_type / mode_label, 非天梯/普通的模式前端显示标签
 
 ### 前端交互
