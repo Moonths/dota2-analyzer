@@ -9,12 +9,14 @@ from fastapi import APIRouter, HTTPException, Query
 from config import settings
 from database.db import (
     get_cached_analysis_by_match,
+    get_cached_raw_data,
     get_db,
     is_valid_analysis,
     save_match_analysis_cache,
+    update_cached_analysis_result,
 )
 from models.schemas import AnalyzeRequest
-from services.analyzer import analyze_match
+from services.analyzer import SKILL_LEVEL_VERSION, analyze_match, skill_level_label
 from services.cache import (
     CacheLockTimeout,
     cache_get_json,
@@ -105,6 +107,27 @@ def _mark_fresh(result: dict) -> dict:
     return _with_share_url(out)
 
 
+async def upgrade_skill_level(match_id: int, result: dict) -> dict:
+    """旧缓存的顶部标签是按旧规则生成的 (裁掉两端、没写"本局")。
+
+    规则版本不同就用缓存的原始比赛数据重算一次: 只换标签, 不重新调 AI;
+    结果写回 Redis 和 SQLite, 之后不再重算。失败不影响返回, 只是标签维持原样。
+    """
+    if result.get("skill_level_version") == SKILL_LEVEL_VERSION:
+        return result
+    try:
+        raw_data = await get_cached_raw_data(match_id)
+        if not raw_data:
+            return result
+        result["skill_level"] = skill_level_label(raw_data)
+        result["skill_level_version"] = SKILL_LEVEL_VERSION
+        await cache_set_json(_analysis_cache_key(match_id), result)
+        await update_cached_analysis_result(match_id, result)
+    except Exception as e:
+        print(f"[analyze] match {match_id} skill_level upgrade failed: {type(e).__name__}: {e}", flush=True)
+    return result
+
+
 async def _load_cached_analysis(match_id: int) -> tuple[dict | None, str | None]:
     """按 Redis -> SQLite 顺序读取共享缓存。
 
@@ -114,12 +137,12 @@ async def _load_cached_analysis(match_id: int) -> tuple[dict | None, str | None]
     cache_key = _analysis_cache_key(match_id)
     redis_cached = await cache_get_json(cache_key)
     if is_valid_analysis(redis_cached):
-        return redis_cached, "redis"
+        return await upgrade_skill_level(match_id, redis_cached), "redis"
 
     db_cached = await get_cached_analysis_by_match(match_id)
     if is_valid_analysis(db_cached):
         await cache_set_json(cache_key, db_cached)
-        return db_cached, "database"
+        return await upgrade_skill_level(match_id, db_cached), "database"
     return None, None
 
 

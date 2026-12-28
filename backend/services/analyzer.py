@@ -297,14 +297,39 @@ def _assign_pids(players: list[dict]) -> None:
             p["pid"] = f"P{i + offset}"
 
 
+# 顶部标签里用的短段位名: 标签空间有限, "万古流芳4" 写成 "万古4" (玩家平时也这么说)
+RANK_SHORT_NAMES = {
+    1: "先锋", 2: "卫士", 3: "中军", 4: "统帅",
+    5: "传奇", 6: "万古", 7: "超凡", 8: "不朽",
+}
+# 顶部标签生成规则的版本号: 规则变了就 +1, 读缓存时会据此用原始比赛数据重算旧结果的标签
+SKILL_LEVEL_VERSION = 2
+
+
+def _rank_short(rank_tier) -> str | None:
+    if not rank_tier:
+        return None
+    tier, star = divmod(int(rank_tier), 10)
+    name = RANK_SHORT_NAMES.get(tier)
+    if not name:
+        return None
+    return name if tier >= 8 else f"{name}{star}"
+
+
 def _rank_range(players: list[dict]) -> str:
-    """段位区间: 去掉最高/最低各 20% 的离群值, 只为让标题短而准"""
+    """本局有已知段位的选手, 最低~最高。
+
+    不裁两端。以前去掉最高/最低各 20% "让标题短而准", 结果一局里段位最低的那个人
+    从标签里消失, 用户把它读成"我的段位被标成了别人的段位"。
+    注意 rank_tier 是 OpenDota 现查的选手最新段位, 不是打这场比赛时的段位。
+    """
     tiers = sorted(p.get("rank_tier") for p in players if p.get("rank_tier"))
     if not tiers:
         return ""
-    trim = len(tiers) // 5
-    lo, hi = tiers[trim], tiers[len(tiers) - 1 - trim]
-    return rank_name(lo) if lo == hi else f"{rank_name(lo)}~{rank_name(hi)}"
+    lo, hi = _rank_short(tiers[0]), _rank_short(tiers[-1])
+    if not lo or not hi:
+        return ""
+    return lo if lo == hi else f"{lo}~{hi}"
 
 
 def _party_text(players: list[dict]) -> str:
@@ -518,7 +543,10 @@ def build_match_context(match_data: dict, heroes: dict[int, dict], items: dict |
 
 
 def _skill_str(data: dict) -> str:
-    """比赛页顶部那个模式/分段标签"""
+    """比赛页顶部那个模式/分段标签。
+
+    段位部分是"本局"的区间, 描述整局的分段, 不是某个人的段位 (后端也不知道看的人是哪位)。
+    """
     skill = data.get("skill")
     avg_mmr = data.get("avg_mmr")
     mode_label, _ = match_mode(data.get("lobby_type"), data.get("game_mode"))
@@ -531,7 +559,12 @@ def _skill_str(data: dict) -> str:
     elif skill:
         base += f" ({ {1: 'Normal', 2: 'High', 3: 'Very High'}.get(skill) })"
     rank_range = _rank_range(data.get("players", []))
-    return f"{base} · {rank_range}" if rank_range else base
+    return f"{base} · 本局 {rank_range}" if rank_range else base
+
+
+def skill_level_label(match_data: dict) -> str:
+    """按现行规则给一场比赛算顶部标签 (读缓存时用它重算旧结果的标签)。"""
+    return _skill_str(match_data)
 
 
 def _get_benchmark(data: dict) -> dict:
@@ -776,6 +809,7 @@ async def analyze_match(match_data: dict, provider: str = "deepseek", model: str
         "radiant_win": overview.get("radiant_win", False),
         "duration": overview.get("duration", 0),
         "skill_level": _skill_str(overview),
+        "skill_level_version": SKILL_LEVEL_VERSION,
         "avg_mmr": overview.get("avg_mmr"),
         "model": model,
     }
