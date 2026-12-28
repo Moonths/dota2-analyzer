@@ -93,6 +93,17 @@ work/dota2-analyzer/
   (2026-12-25 实测一个账号停在 5 周前, 而它的 recentMatches 和单场接口已有新比赛); 常玩的号一般是新的
 - 比赛列表每项带 game_mode / lobby_type / mode_label, 非天梯/普通的模式前端显示标签
 
+### 段位 (rank_tier) 与顶部标签 (skill_level)
+- 段位不是我们判定的: 数值来自 OpenDota 的 rank_tier (档位*10+星), services.steam.rank_name 翻译成中文
+- OpenDota 返回比赛时, 把每个选手的 rank_tier 现查现填成"该选手最新已知段位" (odota/core buildMatch.ts 里
+  LEFT JOIN rank_tier), 不是打这场比赛时的段位; 同一场比赛不同时间去拉, 段位可能不一样 (2026-12-28 实测一场
+  8 月的比赛, 10 人里 5 人与当时不同)。我们缓存的 raw_data 是首次分析那一刻的快照
+- 顶部标签描述的是整局: "天梯 · 本局 传奇1~万古5" = 有已知段位的选手最低~最高, 不裁两端, 也不是看的人自己的段位。
+  旧规则去掉最高/最低各 20%, 段位最低的那个人从标签里消失, 被用户读成"我传奇1 却显示万古4"
+- 标签规则带版本号 skill_level_version: 版本不同的旧缓存结果, 读取时用缓存的 raw_data 重算标签 (只换标签, 不调 AI),
+  写回 Redis + SQLite (routers/analysis.upgrade_skill_level, 分析和分享两个入口都走)
+- 个人页的段位是 OpenDota /players/{id} 的 rank_tier, 同样是"最新已知"; 绑定后每 24h 重读一次
+
 ### 前端交互
 - 首页: 玩家ID搜索(有 localStorage 缓存) 或直接输入比赛ID
 - AI 模型可切换 (DeepSeek 默认)

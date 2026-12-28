@@ -439,6 +439,39 @@ async def get_cached_analysis_by_match(match_id: int) -> Optional[dict]:
         await db.close()
 
 
+async def get_cached_raw_data(match_id: int) -> Optional[dict]:
+    """缓存比赛的原始 OpenDota 数据 (读缓存时用它重算顶部标签), 没有返回 None。"""
+    db = await get_db()
+    try:
+        async with db.execute(
+            "SELECT raw_data FROM match_analysis_cache WHERE match_id = ?",
+            (match_id,),
+        ) as cursor:
+            row = await cursor.fetchone()
+        return json.loads(row["raw_data"]) if row and row["raw_data"] else None
+    finally:
+        await db.close()
+
+
+async def update_cached_analysis_result(match_id: int, result: dict) -> None:
+    """把调整过的分析结果 (目前只有顶部标签) 写回共享缓存, 下次读取不用再算。"""
+    db = await get_db()
+    try:
+        await db.execute(
+            """UPDATE match_analysis_cache
+               SET analysis_result = ?, skill_level = ?
+               WHERE match_id = ?""",
+            (
+                json.dumps(result, ensure_ascii=False),
+                result.get("skill_level"),
+                match_id,
+            ),
+        )
+        await db.commit()
+    finally:
+        await db.close()
+
+
 async def save_match_analysis_cache(
     db: aiosqlite.Connection,
     *,
